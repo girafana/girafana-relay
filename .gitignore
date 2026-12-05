@@ -1,0 +1,6 @@
+/data/
+/secrets/
+/deploy/.env.relay
+*.p8
+/girafana-relay
+/deploy/deploy.local

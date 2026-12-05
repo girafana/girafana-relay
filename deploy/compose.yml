@@ -1,0 +1,30 @@
+name: girafana-relay
+services:
+  relay:
+    build:
+      context: ..
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4390:8080"
+    environment:
+      RELAY_PUBLIC_URL: https://relay.girafana.app
+      RELAY_TRUST_PROXY: "1"
+      APNS_KEY_FILE: /run/secrets/AuthKey.p8
+    env_file:
+      - path: ./.env.relay
+        required: true
+    volumes:
+      - relay-data:/data
+      # secrets/AuthKey.p8: the .p8 key from developer.apple.com > Keys, with "Apple Push
+      # Notifications service" on. Empty while .env.relay has APNS_DRY_RUN=1.
+      - ../secrets:/run/secrets:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    cpus: 0.5
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "2" }
+volumes:
+  relay-data:
