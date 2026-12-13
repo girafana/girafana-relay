@@ -98,6 +98,39 @@ Grafana Alerting: Alerting > Contact points > New contact point > Integration "W
 the URL, save, then use it in a notification policy. "Test" on the contact point sends a test
 alert through the relay.
 
+## Plain messages in the ntfy format
+
+A webhook URL also accepts plain messages in the format [ntfy](https://ntfy.sh) uses. A script or
+service that posts to an ntfy topic can switch by changing only the URL: replace
+`https://ntfy.sh/<topic>` with your webhook URL, or set `https://relay.girafana.app/v1/webhook` as
+the server and the `gfr_…` token as the topic.
+
+```sh
+curl -H "Title: Backup failed" -H "Priority: high" -d "nightly run stopped at 03:12" \
+  https://relay.girafana.app/v1/webhook/gfr_…
+```
+
+- The request body is the message text and must be UTF-8. Title, priority, and click URL come from
+  the `Title`, `Priority`, and `Click` headers, the other names ntfy accepts for them (such as
+  `X-Title`, `t`, and `p`), or the query parameters `?title=`, `?priority=`, and `?click=`. When
+  the body is empty, the `Message` header or `?message=` carries the text. Header values can be
+  RFC 2047 encoded (`=?UTF-8?B?…?=`) for characters outside Latin-1.
+- ntfy's JSON form works too, with the fields `message`, `title`, `priority`, and `click`. Other
+  fields, such as `topic` and `tags`, are ignored: the token goes in the URL or in an
+  `Authorization: Bearer` header, not in `topic`.
+- Priority `5`, `max`, or `urgent` arrives like a critical alert: a Critical Alert on devices with
+  Critical Alerts turned on, otherwise time sensitive. `4` or `high` is time sensitive, `3` or
+  `default` is an ordinary notification, and `2`, `low`, `1`, or `min` arrives without sound.
+- Tags, attachments, actions, delays, email, and Markdown are ignored. A click URL must use `http`
+  or `https`; the push carries it as `girafana.click`, with `girafana.kind` set to `message`.
+- Sending the same message again replaces the earlier notification instead of stacking under it.
+- A payload with an `alerts` list is always read as an alert, even when it also has a `title` or
+  `message` (Grafana's payload has both).
+
+Your webhook URL is secret, and unlike an ntfy topic it can only send: knowing it does not let
+anyone read what you send. A webhook used by [your own relay](#running-your-own-relay) accepts only
+sealed alerts, not plain messages.
+
 ## Running your own relay
 
 Add the relay to the compose file that runs Alertmanager or Grafana, with the token and key the
@@ -219,7 +252,7 @@ Device endpoints take `Authorization: Bearer <deviceSecret>`.
 | `POST /v1/devices/{id}/subscriptions` | `{"ref", "label", "critical", "resolved"}` makes a webhook; add `"joinToken"` to join one, and `"webhookToken"` to restore it if the relay lost it; `"sealed": true` (the device saw the lock) locks a joined or restored webhook to sealed alerts, `"ownRelay": true` (the user chose their own relay) only a restored one: a webhook that exists is otherwise locked by the first sealed alert | `201 {"hookId", "webhookURL", "joinToken", …}` when made, `200 {"hookId", …}` when joined or updated; `403` past 50 webhooks per device |
 | `DELETE /v1/devices/{id}/subscriptions/{hookId}` | | `204`; a webhook no device listens to answers `410` and is deleted after 30 days, unless a device joins it again |
 | `POST /v1/devices/{id}/test` | `{"hookId"?, "critical"}` | `200 {"delivered": true}` |
-| `POST /v1/webhook/{token}` or `POST /v1/webhook` with `Authorization: Bearer <token>` | Alertmanager or Grafana payload | `200 {"delivered", "skipped", "failed"}`, `502` when Apple should be retried, `410` when no device can receive it, `403` once the webhook takes only sealed alerts |
+| `POST /v1/webhook/{token}` or `POST /v1/webhook` with `Authorization: Bearer <token>` | Alertmanager or Grafana payload, or a [plain message](#plain-messages-in-the-ntfy-format) | `200 {"delivered", "skipped", "failed"}`, `400` when a message is invalid, `502` when Apple should be retried, `410` when no device can receive it, `403` once the webhook takes only sealed alerts |
 | `POST /v1/sealed/{token}` or `POST /v1/sealed` with `Authorization: Bearer <token>` | a sealed alert from your own relay (see [The format](#the-format)) | as for `/v1/webhook` |
 
 All devices of one person share a webhook: the app stores the URL and the join token in iCloud
