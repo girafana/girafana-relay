@@ -53,6 +53,12 @@ type Notification struct {
 	// Names are the distinct alert names this notification is about, in order. The app uses them
 	// to skip alerts it already showed from a push when its own background check finds them.
 	Names []string
+
+	// Message is true for a plain message sent the way ntfy takes one, not an alert (see
+	// TextMessage). Priority (1 to 5) and Click are set only for such a message.
+	Message  bool
+	Priority int
+	Click    string
 }
 
 // criticalSeverities are the severity label values that may page through Do Not Disturb. Kept

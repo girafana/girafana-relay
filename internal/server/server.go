@@ -3,13 +3,16 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -405,26 +408,102 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, msgSealedOnly)
 		return
 	}
-	var payload alerts.Webhook
-	if !decode(w, r, maxWebhookBody, &payload) {
+	n, ok := s.readWebhook(w, r)
+	if !ok {
 		return
 	}
 	if err := s.store.MarkAlert(hook.ID); err != nil {
 		log.Printf("webhook hook=%s: mark alert: %v", short(hook.ID), err)
 	}
-	n, ok := alerts.Summarize(payload)
-	if !ok {
+	if n == nil {
 		writeJSON(w, http.StatusOK, map[string]int{"delivered": 0})
 		return
 	}
+	about := fmt.Sprintf("alerts=%d", n.Count)
+	if n.Message {
+		about = fmt.Sprintf("message priority=%d", n.Priority)
+	}
 	s.deliver(w, r, hook, targets, delivery{
 		status: n.Status,
-		key:    retryKey(hook.ID, n),
-		about:  fmt.Sprintf("alerts=%d", n.Count),
+		key:    retryKey(hook.ID, *n),
+		about:  about,
 		push: func(t store.Target) apns.Push {
-			return s.notificationPush(t.Device, t.Subscription, n)
+			return s.notificationPush(t.Device, t.Subscription, *n)
 		},
 	})
+}
+
+// readWebhook reads what was posted to a webhook. That is an Alertmanager or Grafana payload, or
+// a message sent the way ntfy takes one: plain text with a title and priority in headers, or
+// ntfy's JSON form. Every sender that already posts to ntfy can post here by changing only the
+// URL. n is nil for an alert payload without alerts; ok is false when it answered with an error.
+func (s *Server) readWebhook(w http.ResponseWriter, r *http.Request) (n *alerts.Notification, ok bool) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBody))
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		} else {
+			writeError(w, http.StatusBadRequest, "could not read request body")
+		}
+		return nil, false
+	}
+	isJSON := false
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err == nil {
+		isJSON = mt == "application/json" || strings.HasSuffix(mt, "+json")
+	}
+
+	var fields map[string]json.RawMessage
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && trimmed[0] == '{' && json.Unmarshal(trimmed, &fields) == nil {
+		_, hasAlerts := fields["alerts"]
+		_, hasMessage := fields["message"]
+		_, hasTitle := fields["title"]
+		isMessage := hasMessage || hasTitle
+		if !isMessage && !hasAlerts && !isJSON {
+			// Text that happens to look like JSON, from a sender that didn't say it is: ntfy shows
+			// it as it is, and so does the relay.
+			return s.textMessage(w, r, body)
+		}
+		if hasAlerts || !isMessage {
+			var payload alerts.Webhook
+			if err := json.Unmarshal(trimmed, &payload); err != nil {
+				writeError(w, http.StatusBadRequest, "request body is not a valid Alertmanager or Grafana payload")
+				return nil, false
+			}
+			summary, found := alerts.Summarize(payload)
+			if !found {
+				return nil, true
+			}
+			return &summary, true
+		}
+		// ntfy's JSON form. Grafana's own payload has a "message" too, but always with "alerts".
+		var m alerts.MessageJSON
+		if err := json.Unmarshal(trimmed, &m); err != nil {
+			writeError(w, http.StatusBadRequest, "request body is not valid message JSON: "+err.Error())
+			return nil, false
+		}
+		msg, err := alerts.JSONMessage(m)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return nil, false
+		}
+		return &msg, true
+	}
+	if isJSON {
+		writeError(w, http.StatusBadRequest, "request body is not valid JSON")
+		return nil, false
+	}
+	return s.textMessage(w, r, body)
+}
+
+func (s *Server) textMessage(w http.ResponseWriter, r *http.Request, body []byte) (*alerts.Notification, bool) {
+	msg, err := alerts.TextMessage(r.Header, r.URL.Query(), body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return nil, false
+	}
+	return &msg, true
 }
 
 // sealed takes a notification from a relay the user runs: its text is sealed with a key only the
@@ -538,7 +617,12 @@ func (s *Server) push(ctx context.Context, d store.Device, sub store.Subscriptio
 }
 
 func (s *Server) notificationPush(d store.Device, sub store.Subscription, n alerts.Notification) apns.Push {
-	return s.apnsPush(d, n.Status, BuildPayload(n, sub, n.Critical && sub.Critical), CollapseID(sub.HookID, n.GroupKey))
+	p := s.apnsPush(d, n.Status, BuildPayload(n, sub, n.Critical && sub.Critical), CollapseID(sub.HookID, n.GroupKey))
+	if notificationLevel(n, false) == "passive" {
+		// A low-priority message: no reason to wake the device for it.
+		p.Priority = 5
+	}
+	return p
 }
 
 func (s *Server) sealedPush(d store.Device, sub store.Subscription, env seal.Envelope) apns.Push {
@@ -603,7 +687,14 @@ func encodePayload(n alerts.Notification, sub store.Subscription, critical bool,
 		// The app's background check skips these alerts, because this push already showed them.
 		info["alerts"] = names
 	}
-	return encode(aps(n.Status, critical, sub, title, body), info, sub)
+	if n.Message {
+		info["kind"] = "message"
+		info["priority"] = n.Priority
+		if n.Click != "" {
+			info["click"] = n.Click
+		}
+	}
+	return encode(aps(notificationLevel(n, critical), sub, title, body), info, sub)
 }
 
 // BuildSealedPayload makes the APNs JSON for a sealed notification. The title and body here are
@@ -625,7 +716,7 @@ func BuildSealedPayload(env seal.Envelope, sub store.Subscription, critical bool
 		"sealed": env.Sealed,
 		"level":  level(env.Status, critical),
 	}
-	quiet := func() map[string]any { return aps(alerts.Resolved, false, sub, title, msgSealedBody) }
+	quiet := func() map[string]any { return aps("passive", sub, title, msgSealedBody) }
 	data := encode(quiet(), info, sub)
 	if len(data) > maxPayload {
 		// Only a long server name can push it over; the app adds the name itself.
@@ -637,17 +728,17 @@ func BuildSealedPayload(env seal.Envelope, sub store.Subscription, critical bool
 
 // aps is the part of a push iOS reads. mutable-content lets the app's notification extension
 // open sealed text and note which alerts the push showed before the notification appears.
-func aps(status string, critical bool, sub store.Subscription, title, body string) map[string]any {
+func aps(lvl string, sub store.Subscription, title, body string) map[string]any {
 	a := map[string]any{
 		"alert":              alertJSON(title, sub.Label, body),
 		"thread-id":          sub.HookID,
 		"mutable-content":    1,
-		"interruption-level": level(status, critical),
+		"interruption-level": lvl,
 	}
-	switch a["interruption-level"] {
+	switch lvl {
 	case "critical":
 		a["sound"] = map[string]any{"critical": 1, "name": "default", "volume": 1.0}
-	case "time-sensitive":
+	case "time-sensitive", "active":
 		a["sound"] = "default"
 	}
 	return a
@@ -664,6 +755,20 @@ func level(status string, critical bool) string {
 	default:
 		return "time-sensitive"
 	}
+}
+
+// notificationLevel is level for an alert. A message follows its ntfy priority: 1 and 2 arrive
+// quietly, 3 as an ordinary notification, 4 as time sensitive, and 5 like a critical alert.
+func notificationLevel(n alerts.Notification, critical bool) string {
+	if n.Message && n.Status != alerts.Resolved {
+		switch n.Priority {
+		case alerts.PriorityMin, alerts.PriorityLow:
+			return "passive"
+		case alerts.PriorityDefault:
+			return "active"
+		}
+	}
+	return level(n.Status, critical)
 }
 
 // now is the relay's clock, replaced in tests.
@@ -683,7 +788,11 @@ func encode(aps, info map[string]any, sub store.Subscription) []byte {
 }
 
 func alertJSON(title, subtitle, body string) map[string]string {
-	a := map[string]string{"title": title}
+	a := map[string]string{}
+	if title != "" {
+		// A message may come without a title; then the device shows only its text.
+		a["title"] = title
+	}
 	if subtitle != "" {
 		a["subtitle"] = subtitle
 	}
